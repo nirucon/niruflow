@@ -1,3 +1,22 @@
+# NIRUFLOW 1.1.0
+
+Built on NIRUKIT (the shared toolkit of the NIRUX apps) instead of its own
+copies of the theme, font, canvas, window and event loop code; a fix in
+NIRUKIT now reaches NIRUFLOW with its next release. Same pages, keys and
+look: 37 of 39 golden images (every page, a storage scan, a selected row,
+the confirmation dialog and the theme list, in three themes) are
+identical pixel for pixel, and the other two differ only in the live disk
+line of the overview.
+
+- First frame about 29 ms (1.0.0: about 30 to 32 ms on the same machine),
+  memory after start about 10.7 MB (1.0.0: about 13.2 MB), no CPU use
+  while idle. The binary is 1 % larger.
+- The font lookup (`fc-match`) is cached between starts, the window does
+  not draw while it is hidden, and a keyboard layout change is followed
+  without a restart.
+- The window class is now `niruflow` for both parts of `WM_CLASS` (it was
+  `niruflow` and `NIRUFLOW`), as in the desktop file's `StartupWMClass`.
+
 # NIRUFLOW 1.0.0
 
 A rewrite in Rust with full feature parity: one static binary instead of a

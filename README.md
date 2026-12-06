@@ -13,7 +13,8 @@ large and duplicate files, forgotten files, project artifacts and Docker
 leftovers. It has a desktop window and a command line that prints JSON.
 Since 1.0.0 it is a single Rust binary: an X11 window drawn on its own
 canvas (no Qt, GTK or web engine) and parallel scans that never block the
-window.
+window. Since 1.1.0 the window is built on NIRUKIT, the shared toolkit of
+the NIRUX apps (theme, font, canvas, window and event loop).
 
 It keeps destructive work explicit. Scans are read-only, removals need
 confirmation, and cleanup moves files to a quarantine you can restore from
