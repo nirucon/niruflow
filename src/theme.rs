@@ -39,7 +39,7 @@ pub fn blend(a: u32, b: u32, amount: f32) -> u32 {
 }
 
 fn builtin(name: &str) -> Option<Palette> {
-    let (background, foreground, muted, border, accent) = nirukit::theme::base_colors(name)?;
+    let [background, foreground, muted, border, accent] = nirukit::theme::builtin_colors(name)?;
     Some(Palette {
         background,
         surface: blend(background, foreground, 0.05),
