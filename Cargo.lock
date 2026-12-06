@@ -238,12 +238,22 @@ dependencies = [
 name = "niruflow"
 version = "1.0.0"
 dependencies = [
- "ab_glyph",
  "libc",
  "miniz_oxide",
+ "nirukit",
  "rusqlite",
  "serde_json",
  "sha2",
+ "toml",
+]
+
+[[package]]
+name = "nirukit"
+version = "0.3.0"
+source = "git+https://github.com/nirucon/nirukit?tag=v0.3.0#07439ae16e1a21a7029324313c28b76824acc6ea"
+dependencies = [
+ "ab_glyph",
+ "libc",
  "toml",
  "x11rb",
 ]

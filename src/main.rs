@@ -2,7 +2,6 @@
 //! command line as 0.x (JSON on stdout), and an X11 window.
 mod app;
 mod backup;
-mod canvas;
 mod cleanup;
 mod compose;
 mod config;
@@ -16,11 +15,9 @@ mod safety;
 mod scheduler;
 mod storage;
 mod store;
-mod text;
 mod theme;
 mod ui;
 mod walk;
-mod x;
 
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -412,6 +409,11 @@ extern "C" {
 }
 
 fn main() {
+    nirukit::app::init("niruflow");
+    // The switch of 1.0 for the NIRUKIT one (before any thread starts).
+    if std::env::var_os("NIRUFLOW_NO_SHM").is_some() {
+        std::env::set_var("NIRU_NO_SHM", "1");
+    }
     unsafe { tzset() };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = parse(&argv);

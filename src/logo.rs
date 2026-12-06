@@ -1,8 +1,8 @@
 //! The NIRUFLOW logo: chunky 5x7 pixel letters in the theme accent with a
 //! drop shadow, the retro look of the suite (adapted from NIRUFM), and the
 //! window icon: three pixel bars flowing into a tray.
-use crate::canvas::{Canvas, Rect};
-use crate::theme::{blend, Colors};
+use crate::theme::blend;
+use nirukit::canvas::{Canvas, Rect};
 
 /// 5x7 glyphs, one row per byte, bit 4 = leftmost column.
 fn glyph(c: char) -> [u8; 7] {
@@ -63,23 +63,23 @@ pub fn word(cv: &mut Canvas, x: i32, y: i32, s: &str, px: i32, color: u32, shado
 }
 
 /// ARGB window icons: descending bars (a cleanup flow) in the accent.
-pub fn window_icons(p: &Colors) -> Vec<(u32, u32, Vec<u32>)> {
+pub fn window_icons(accent: u32) -> Vec<(u32, u32, Vec<u32>)> {
     [16u32, 32, 48]
         .iter()
         .map(|&s| {
             let mut cv = Canvas::new(s as i32, s as i32);
             let u = (s / 16) as i32;
-            let dark = blend(p.accent, 0x000000, 0.35);
+            let dark = blend(accent, 0x000000, 0.35);
             for (i, w) in [12, 9, 6].iter().enumerate() {
                 cv.fill(
                     Rect::new(2 * u, (2 + 3 * i as i32) * u, w * u, 2 * u),
-                    p.accent,
+                    accent,
                 );
             }
             cv.fill(Rect::new(u, 12 * u, 14 * u, u), dark);
-            cv.fill(Rect::new(u, 13 * u, 14 * u, 2 * u), p.accent);
+            cv.fill(Rect::new(u, 13 * u, 14 * u, 2 * u), accent);
             let argb = cv
-                .px
+                .pixels()
                 .iter()
                 .map(|v| if *v == 0 { 0 } else { 0xff00_0000 | v })
                 .collect();

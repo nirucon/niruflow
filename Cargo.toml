@@ -7,8 +7,7 @@ license = "MIT"
 description = "Local-first maintenance cockpit for the NIRU suite (X11)"
 
 [dependencies]
-x11rb = { version = "0.13", features = ["shm"] }
-ab_glyph = "0.2"
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.3.0" }
 toml = "0.8"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }

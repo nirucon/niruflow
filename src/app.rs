@@ -1,22 +1,23 @@
-//! The NIRUFLOW window: one canvas, an event loop on the X socket, an
-//! eventfd for finished background work and inotify for the NIRUWM theme,
-//! so the window sleeps while idle. Every scan runs on a worker thread.
-use crate::canvas::{Canvas, Rect};
+//! The NIRUFLOW window on the NIRUKIT shell: the shell sleeps in poll() on
+//! the X socket, its waker (finished background work) and inotify for the
+//! NIRUWM theme, so the window does nothing while idle. The whole window is
+//! laid out and drawn into one picture of its own (the click targets come
+//! from the same pass) and the shell sends it tile by tile. Every scan runs
+//! on a worker thread.
 use crate::config::R;
-use crate::text::{Size, Text};
 use crate::theme::{self, Colors};
 use crate::ui::{keysym_char, Field, PickMode, Picker, Table};
-use crate::x::{Res, X};
+use nirukit::canvas::{Canvas, Rect};
+use nirukit::shell::{self, Frame, Icons, KeyEv, Mods, Mouse, Redraw, Waker};
+use nirukit::text::{Size, Text};
+use nirukit::x::Res;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{KeyButMask, SelectionRequestEvent};
-use x11rb::protocol::Event;
 
 #[path = "pages.rs"]
 mod pages;
@@ -232,14 +233,170 @@ pub type Done = Box<dyn FnOnce(&mut App) + Send>;
 pub struct Ctx {
     pub cancel: Arc<AtomicBool>,
     tx: Sender<Done>,
-    wake: i32,
+    wake: Waker,
 }
 
 impl Ctx {
     pub fn send(&self, d: Done) {
         let _ = self.tx.send(d);
-        let one: u64 = 1;
-        unsafe { libc::write(self.wake, &one as *const u64 as *const libc::c_void, 8) };
+        self.wake.wake();
+    }
+}
+
+impl App {
+    /// What the shell should do after a handler: draw again if it changed
+    /// anything.
+    fn redraw(&mut self) -> Redraw {
+        if self.dirty {
+            Redraw::Full
+        } else {
+            Redraw::None
+        }
+    }
+}
+
+impl shell::App for App {
+    fn paint(&mut self, f: &mut Frame) {
+        f.cv.blit(self.cv.tile, self.cv.pixels());
+    }
+
+    fn dirty(&mut self, out: &mut Vec<Rect>) {
+        out.push(self.cv.tile);
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        if w != self.cv.tile.w || h != self.cv.tile.h {
+            self.cv = Canvas::new(w, h);
+            self.dirty = true;
+        }
+    }
+
+    fn prepare(&mut self, _text: &mut Text, theme: &nirukit::theme::Theme) {
+        if theme.name != self.desktop_theme {
+            self.desktop_theme.clone_from(&theme.name);
+            self.reload_theme();
+        }
+        self.draw();
+        self.dirty = false;
+        if !self.shown_once {
+            self.shown_once = true;
+            self.soon = Some(Instant::now());
+        }
+        if std::env::var_os("NIRUFLOW_HITS").is_some() {
+            self.dump_hits();
+        }
+    }
+
+    fn key(&mut self, k: &KeyEv) -> Redraw {
+        self.key_press(k.sym, k.ctrl, k.shift, k.alt);
+        Redraw::Full
+    }
+
+    fn pointer_mods(&mut self, m: Mods) {
+        self.mods = m;
+    }
+
+    fn mouse(&mut self, m: Mouse) -> Redraw {
+        match m {
+            Mouse::Press { x, y, button } => {
+                let Mods { ctrl, shift, .. } = self.mods;
+                self.press(x, y, button, ctrl, shift);
+                return Redraw::Full;
+            }
+            Mouse::Motion { x, y } => {
+                self.mouse = (x, y);
+                let h = self.hit_at(x, y);
+                if let Some(p) = &mut self.popup {
+                    if let Some(Hit::PopItem(i)) = h {
+                        if p.hover != i {
+                            p.hover = i;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                if h != self.hover {
+                    self.hover = h;
+                    self.dirty = true;
+                }
+            }
+            Mouse::Leave => {
+                if self.hover.is_some() {
+                    self.hover = None;
+                    self.dirty = true;
+                }
+            }
+        }
+        self.redraw()
+    }
+
+    fn poll(&mut self) -> Redraw {
+        self.worker_messages();
+        self.redraw()
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        match (self.soon, self.smoke_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn tick(&mut self) -> Redraw {
+        if self.soon.is_some_and(|t| Instant::now() >= t) {
+            self.soon = None;
+            self.dirty = true;
+        }
+        if self.shown_once && !self.overview_read {
+            // The overview reads the history after the first frame.
+            self.overview_read = true;
+            self.refresh_overview();
+        }
+        if self.smoke_until.is_some_and(|t| Instant::now() >= t) {
+            self.quit = true;
+        }
+        self.redraw()
+    }
+
+    fn visible(&mut self, _v: bool) {}
+
+    fn title(&self) -> &str {
+        TITLE
+    }
+
+    fn wants_quit(&self) -> bool {
+        self.quit
+    }
+
+    fn close_requested(&mut self) -> bool {
+        self.try_close();
+        if !self.quit {
+            // The dialog that says why shows with the next frame.
+            self.soon = Some(Instant::now());
+        }
+        self.quit
+    }
+
+    fn take_copy(&mut self) -> Option<String> {
+        self.copy_out.take()
+    }
+
+    fn take_paste(&mut self) -> bool {
+        std::mem::take(&mut self.paste_wanted)
+    }
+
+    fn pasted(&mut self, text: &str) -> Redraw {
+        let s = text.replace(['\n', '\r'], " ");
+        self.paste(&s);
+        self.redraw()
+    }
+
+    fn take_icon(&mut self) -> Option<Icons> {
+        self.icon_out.take()
+    }
+
+    fn files_changed(&mut self) -> Redraw {
+        self.reload_theme();
+        self.redraw()
     }
 }
 
@@ -287,11 +444,22 @@ impl Flow {
 }
 
 pub struct App {
-    x: X,
+    /// The whole window's picture; the shell sends it tile by tile.
     cv: Canvas,
     text: Text,
     c: Colors,
     desktop_theme: String,
+    /// For the shell: a paste to ask for, text and icons to hand over.
+    paste_wanted: bool,
+    copy_out: Option<String>,
+    icon_out: Option<Icons>,
+    /// The modifiers of the button press being handled.
+    mods: Mods,
+    /// The overview has read the history (after the first frame).
+    overview_read: bool,
+    /// When the shell should come back: the overview's history after the
+    /// first frame, the dialog of a refused close.
+    soon: Option<Instant>,
     m: Metrics,
     cfg: Value,
     page: usize,
@@ -308,11 +476,9 @@ pub struct App {
     jobs: usize,
     tx: Sender<Done>,
     rx: Receiver<Done>,
-    wake: i32,
-    inotify: i32,
+    wake: Waker,
     dirty: bool,
     quit: bool,
-    started: Instant,
     shown_once: bool,
     smoke_until: Option<Instant>,
     page_scroll: [i32; 9],
@@ -320,7 +486,6 @@ pub struct App {
     content: Rect,
     base_clip: Rect,
     last_click: Option<(Hit, Instant)>,
-    clipboard: String,
     // Page state
     ov_status: String,
     ov_disk: String,
@@ -358,59 +523,58 @@ pub struct App {
     sched_loaded: bool,
 }
 
-fn event_mods(state: KeyButMask) -> (bool, bool, bool) {
-    (
-        state.contains(KeyButMask::CONTROL),
-        state.contains(KeyButMask::SHIFT),
-        state.contains(KeyButMask::MOD1),
-    )
+const TITLE: &str = concat!("NIRUFLOW ", env!("CARGO_PKG_VERSION"));
+
+/// The accent of the window icon, for the shell's icon function.
+static ICON_ACCENT: AtomicU32 = AtomicU32::new(0);
+
+fn icons(_: &nirukit::theme::Palette) -> Icons {
+    crate::logo::window_icons(ICON_ACCENT.load(Ordering::Relaxed))
 }
 
 pub fn launch(cfg: Value, started: Instant) -> Res<()> {
-    let mut app = App::new(cfg, started)?;
-    app.run()
+    // The theme as configured (the shell then asks NIRUWM for the one in
+    // effect): the font, and the colours of the first frame.
+    let desktop = nirukit::theme::load(None);
+    let font_px = theme::configured_font_size(&theme::config_home()).unwrap_or(14.0);
+    let s = (font_px / 14.0).clamp(0.6, 3.0);
+    let size = ((1180.0 * s) as u16, (760.0 * s) as u16);
+    let text = Text::new(desktop.font_path.as_deref())?;
+    let mut app = App::new(cfg, text, font_px, s, size, desktop.name);
+    let opts = shell::Opts {
+        title: TITLE,
+        class: "niruflow",
+        size,
+        pos: (0, 0),
+        min: (0, 0),
+        kind: nirukit::x::Kind::Normal,
+        icon: icons,
+        watch: Vec::new(),
+        claim: None,
+        conn: None,
+    };
+    shell::run(&mut app, opts, started)
 }
 
 impl App {
-    pub fn new(cfg: Value, started: Instant) -> Res<Self> {
+    fn new(
+        cfg: Value,
+        text: Text,
+        font_px: f32,
+        s: f32,
+        (w, h): (u16, u16),
+        desktop_theme: String,
+    ) -> Self {
         let base = theme::config_home();
-        let font_px = theme::configured_font_size(&base).unwrap_or(14.0);
-        let font_path = theme::configured_font_path(&base);
-        // Finding the font (fc-match) overlaps with connecting to X.
-        let font = std::thread::spawn(move || Text::new(font_path.as_deref()));
-        let s = (font_px / 14.0).clamp(0.6, 3.0);
-        let (w, h) = ((1180.0 * s) as u16, (760.0 * s) as u16);
-        let x = X::open(w, h, &format!("NIRUFLOW {}", crate::VERSION))?;
-        let desktop_theme = x
-            .root_theme()
-            .unwrap_or_else(|| theme::configured_theme(&base));
         let theme_name = cfg
             .get("theme")
             .and_then(Value::as_str)
             .unwrap_or("Niru Noir")
             .to_string();
         let c = theme::colors(&theme_name, &base, &desktop_theme);
-        let _ = x.set_icon(&crate::logo::window_icons(&c));
-        let text = font.join().map_err(|_| "font thread failed")??;
+        ICON_ACCENT.store(c.accent, Ordering::Relaxed);
         let m = metrics(&text, font_px, s);
-        let inotify = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if inotify >= 0 {
-            for dir in [base.join("niruwm"), base.join("niruwm/themes")] {
-                if let Ok(cs) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
-                    unsafe {
-                        libc::inotify_add_watch(
-                            inotify,
-                            cs.as_ptr(),
-                            libc::IN_CLOSE_WRITE
-                                | libc::IN_MOVED_TO
-                                | libc::IN_CREATE
-                                | libc::IN_DELETE,
-                        )
-                    };
-                }
-            }
-        }
-        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake = shell::waker();
         let (tx, rx) = std::sync::mpsc::channel();
         let tables = vec![
             Table::new(&["Time", "Rule", "Action", "File"], true, true),
@@ -469,10 +633,15 @@ impl App {
             .then(|| Instant::now() + Duration::from_millis(1500));
         let mut app = App {
             cv: Canvas::new(w as i32, h as i32),
-            x,
             text,
             c,
             desktop_theme,
+            paste_wanted: false,
+            copy_out: None,
+            icon_out: None,
+            mods: Mods::default(),
+            overview_read: false,
+            soon: None,
             m,
             cfg,
             page: 0,
@@ -490,10 +659,8 @@ impl App {
             tx,
             rx,
             wake,
-            inotify,
             dirty: true,
             quit: false,
-            started,
             shown_once: false,
             smoke_until,
             page_scroll: [0; 9],
@@ -501,7 +668,6 @@ impl App {
             content: Rect::default(),
             base_clip: Rect::new(0, 0, w as i32, h as i32),
             last_click: None,
-            clipboard: String::new(),
             ov_status: String::new(),
             ov_disk: String::new(),
             ov_empty: String::new(),
@@ -539,8 +705,7 @@ impl App {
         };
         app.show_rule();
         app.refresh_locations();
-        app.x.map()?;
-        Ok(app)
+        app
     }
 
     fn theme_name(&self) -> String {
@@ -553,14 +718,11 @@ impl App {
 
     fn reload_theme(&mut self) {
         let base = theme::config_home();
-        self.desktop_theme = self
-            .x
-            .root_theme()
-            .unwrap_or_else(|| theme::configured_theme(&base));
         let c = theme::colors(&self.theme_name(), &base, &self.desktop_theme);
         if c != self.c {
             self.c = c;
-            let _ = self.x.set_icon(&crate::logo::window_icons(&c));
+            ICON_ACCENT.store(c.accent, Ordering::Relaxed);
+            self.icon_out = Some(crate::logo::window_icons(c.accent));
             if self.theme_name() == theme::FOLLOW {
                 self.status = "NIRUX theme changed; palette updated".into();
             }
@@ -796,86 +958,6 @@ impl App {
 
     // ------------------------------------------------------------- loop
 
-    pub fn run(&mut self) -> Res<()> {
-        let xfd = {
-            use std::os::fd::AsRawFd;
-            self.x.c.stream().as_raw_fd()
-        };
-        while !self.quit {
-            while let Some(ev) = self.x.c.poll_for_event()? {
-                self.event(ev)?;
-            }
-            if self.quit {
-                break;
-            }
-            if self.smoke_until.is_some_and(|t| Instant::now() >= t) {
-                break;
-            }
-            if self.dirty {
-                self.draw();
-                self.x.present(&self.cv)?;
-                self.dirty = false;
-                if !self.shown_once {
-                    self.shown_once = true;
-                    if std::env::var_os("NIRUFLOW_TIMING").is_some() {
-                        eprintln!(
-                            "niruflow: first frame after {:.1} ms",
-                            self.started.elapsed().as_secs_f64() * 1000.0
-                        );
-                    }
-                    // The overview reads the history after the first frame.
-                    self.refresh_overview();
-                }
-                if std::env::var_os("NIRUFLOW_HITS").is_some() {
-                    self.dump_hits();
-                }
-                continue;
-            }
-            self.x.c.flush()?;
-            let timeout = self
-                .smoke_until
-                .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1)
-                .unwrap_or(-1);
-            let mut fds = [
-                libc::pollfd {
-                    fd: xfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.wake,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.inotify,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let n = if self.inotify >= 0 { 3 } else { 2 };
-            unsafe { libc::poll(fds.as_mut_ptr(), n, timeout) };
-            if fds[1].revents & libc::POLLIN != 0 {
-                let mut v = 0u64;
-                unsafe { libc::read(self.wake, &mut v as *mut u64 as *mut libc::c_void, 8) };
-                self.worker_messages();
-            }
-            if n == 3 && fds[2].revents & libc::POLLIN != 0 {
-                let mut buf = [0u8; 4096];
-                while unsafe {
-                    libc::read(
-                        self.inotify,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                } > 0
-                {}
-                self.reload_theme();
-            }
-        }
-        Ok(())
-    }
-
     /// For the end-to-end test: where the clickable things are.
     fn dump_hits(&self) {
         for (r, h) in &self.hits {
@@ -907,86 +989,11 @@ impl App {
         self.quit = true;
     }
 
-    fn event(&mut self, ev: Event) -> Res<()> {
-        match ev {
-            Event::Expose(e) if e.count == 0 => self.dirty = true,
-            Event::ConfigureNotify(e) => {
-                if e.width as i32 != self.cv.w || e.height as i32 != self.cv.h {
-                    self.cv.resize(e.width as i32, e.height as i32);
-                    self.dirty = true;
-                }
-            }
-            Event::ClientMessage(e) => {
-                if e.type_ == self.x.atoms.wm_protocols
-                    && e.data.as_data32()[0] == self.x.atoms.wm_delete
-                {
-                    self.try_close();
-                    self.dirty = true;
-                }
-            }
-            Event::PropertyNotify(e) => {
-                if e.window == self.x.root && e.atom == self.x.atoms.niruwm_theme {
-                    self.reload_theme();
-                }
-            }
-            Event::SelectionRequest(e) => self.answer_selection(&e),
-            Event::SelectionNotify(e) => {
-                if e.property != x11rb::NONE {
-                    if let Some(data) = self.x.take_selection() {
-                        let s = String::from_utf8_lossy(&data).replace(['\n', '\r'], " ");
-                        self.paste(&s);
-                    }
-                }
-            }
-            Event::MotionNotify(e) => {
-                self.mouse = (e.event_x as i32, e.event_y as i32);
-                let h = self.hit_at(self.mouse.0, self.mouse.1);
-                if let Some(p) = &mut self.popup {
-                    if let Some(Hit::PopItem(i)) = h {
-                        if p.hover != i {
-                            p.hover = i;
-                            self.dirty = true;
-                        }
-                    }
-                }
-                if h != self.hover {
-                    self.hover = h;
-                    self.dirty = true;
-                }
-            }
-            Event::LeaveNotify(_) => {
-                if self.hover.is_some() {
-                    self.hover = None;
-                    self.dirty = true;
-                }
-            }
-            Event::ButtonPress(e) => {
-                let (ctrl, shift, _) = event_mods(e.state);
-                self.press(e.event_x as i32, e.event_y as i32, e.detail, ctrl, shift);
-                self.dirty = true;
-            }
-            Event::KeyPress(e) => {
-                let ks = self.x.keysym(e.detail, e.state);
-                let (ctrl, shift, alt) = event_mods(e.state);
-                self.key(ks, ctrl, shift, alt);
-                self.dirty = true;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn answer_selection(&mut self, e: &SelectionRequestEvent) {
-        let text = self.clipboard.clone();
-        let _ = self.x.answer_text(e, &text);
-    }
-
     fn copy(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
-        self.clipboard = text;
-        let _ = self.x.own_clipboard();
+        self.copy_out = Some(text);
         self.status = "Copied to the clipboard".into();
     }
 
@@ -1152,8 +1159,8 @@ impl App {
             .unwrap_or(100)
             + 2 * self.m.pad;
         let h = items.len() as i32 * self.m.row_h + 4;
-        let x = x.min(self.cv.w - w - 2).max(0);
-        let y = y.min(self.cv.h - h - 2).max(0);
+        let x = x.min(self.cv.tile.w - w - 2).max(0);
+        let y = y.min(self.cv.tile.h - h - 2).max(0);
         self.popup = Some(Popup {
             owner: PopOwner::Context,
             items,
@@ -1184,10 +1191,10 @@ impl App {
             + 2 * self.m.pad;
         let h = items.len() as i32 * self.m.row_h + 4;
         let mut y = r.y + r.h;
-        if y + h > self.cv.h {
+        if y + h > self.cv.tile.h {
             y = (r.y - h).max(0);
         }
-        let x = r.x.min(self.cv.w - w).max(0);
+        let x = r.x.min(self.cv.tile.w - w).max(0);
         let hover = self.combo_index(id);
         self.popup = Some(Popup {
             owner: PopOwner::Combo(id),
@@ -1296,7 +1303,7 @@ impl App {
             _ => {}
         }
         if ctrl && (ks == 0x76 || ks == 0x56) {
-            let _ = self.x.request_clipboard(self.x.atoms.utf8);
+            self.paste_wanted = true;
             return;
         }
         let d = self.dialogs.front_mut().unwrap();
@@ -1344,7 +1351,7 @@ impl App {
         }
     }
 
-    fn key(&mut self, ks: u32, ctrl: bool, shift: bool, alt: bool) {
+    fn key_press(&mut self, ks: u32, ctrl: bool, shift: bool, alt: bool) {
         if let Some(p) = &mut self.popup {
             match ks {
                 0xff1b => self.popup = None,
@@ -1397,7 +1404,7 @@ impl App {
                     _ => {}
                 }
                 if ctrl && (ks == 0x76 || ks == 0x56) {
-                    let _ = self.x.request_clipboard(self.x.atoms.utf8);
+                    self.paste_wanted = true;
                     return;
                 }
                 if ctrl && (ks == 0x63 || ks == 0x43) {
@@ -1496,7 +1503,7 @@ impl App {
 
     fn frame(&mut self, r: Rect, c: u32) {
         if !self.measuring {
-            self.cv.frame(r, c);
+            self.cv.frame(r, c, 1);
         }
     }
 
@@ -1874,7 +1881,7 @@ impl App {
 
     pub fn draw(&mut self) {
         self.hits.clear();
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         let m = self.m;
         self.cv.fill(Rect::new(0, 0, w, h), self.c.bg);
         // Header: the pixel logo, the theme and Close.
@@ -1919,7 +1926,7 @@ impl App {
         let bottom = h - m.status_h;
         let side = Rect::new(m.pad, top, m.side_w, bottom - top - m.gap);
         self.cv.fill(side, self.c.panel);
-        self.cv.frame(side, self.c.border);
+        self.cv.frame(side, self.c.border, 1);
         let mut y = side.y + m.gap;
         for (i, name) in PAGES.iter().enumerate() {
             let r = Rect::new(side.x + 4, y, side.w - 8, m.row_h + 6);
@@ -1970,8 +1977,8 @@ impl App {
         let bottom_y = content.y + content.h - scroll;
         let end = self.draw_page(content.x, y, content.w, bottom_y);
         self.page_h = end + scroll - content.y;
-        self.cv.reset_clip();
-        self.base_clip = Rect::new(0, 0, self.cv.w, self.cv.h);
+        self.cv.unclip();
+        self.base_clip = Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h);
         // Keep hits inside the visible page.
         self.hits.retain(|(r, h)| {
             matches!(
@@ -2013,7 +2020,7 @@ impl App {
     fn draw_popup(&mut self, p: &Popup) {
         self.hits.clear();
         self.cv.fill(p.rect, self.c.panel);
-        self.cv.frame(p.rect, self.c.muted);
+        self.cv.frame(p.rect, self.c.muted, 1);
         for (i, item) in p.items.iter().enumerate() {
             let r = Rect::new(
                 p.rect.x + 2,
@@ -2039,7 +2046,7 @@ impl App {
 
     fn draw_dialog(&mut self, mut d: Dialog) -> Dialog {
         let m = self.m;
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         self.cv.tint(Rect::new(0, 0, w, h), 0x000000, 110);
         self.hits.push((Rect::new(0, 0, w, h), Hit::Shade));
         let wide = matches!(d.kind, DlgKind::Pick(_)) || !d.detail.is_empty();
@@ -2065,7 +2072,7 @@ impl App {
         let dh = (m.title.height + m.gap + body_h + extra + m.bh + 3 * m.pad).min(h - 2 * m.pad);
         let r = Rect::new((w - dw) / 2, (h - dh) / 2, dw, dh);
         self.cv.fill(r, self.c.bg);
-        self.cv.frame(r, self.c.muted);
+        self.cv.frame(r, self.c.muted, 1);
         self.base_clip = r;
         self.cv.set_clip(r);
         let x = r.x + m.pad;
@@ -2082,7 +2089,7 @@ impl App {
                 y += m.gap / 2;
                 let box_r = Rect::new(x, y, inner_w, (300.0 * m.s) as i32);
                 self.cv.fill(box_r, self.c.panel);
-                self.cv.frame(box_r, self.c.border);
+                self.cv.frame(box_r, self.c.border, 1);
                 self.hits.push((box_r, Hit::Dlg(DlgHit::Detail)));
                 let lines = (box_r.h - 8) / (m.small.height + 1);
                 self.cv.set_clip(box_r.inset(2));
@@ -2165,7 +2172,7 @@ impl App {
                 y += m.bh + m.gap;
                 let lr = Rect::new(x, y, inner_w, (360.0 * m.s) as i32 - m.bh);
                 self.cv.fill(lr, self.c.panel);
-                self.cv.frame(lr, self.c.border);
+                self.cv.frame(lr, self.c.border, 1);
                 self.hits.push((lr, Hit::Dlg(DlgHit::List)));
                 let vis = ((lr.h - 4) / m.row_h).max(1) as usize;
                 p.top = p.top.min(p.entries.len().saturating_sub(vis));
@@ -2236,15 +2243,19 @@ impl App {
                 self.cv.frame(
                     Rect::new(bx + okw + m.gap - 2, by - 2, cw + 4, m.bh + 4),
                     self.c.accent,
+                    1,
                 );
             }
         }
         self.draw_btn(bx, by, ok, Some(Hit::Dlg(DlgHit::Ok)));
         if !matches!(d.kind, DlgKind::Confirm) || d.yes_focus {
-            self.cv
-                .frame(Rect::new(bx - 2, by - 2, okw + 4, m.bh + 4), self.c.accent);
+            self.cv.frame(
+                Rect::new(bx - 2, by - 2, okw + 4, m.bh + 4),
+                self.c.accent,
+                1,
+            );
         }
-        self.cv.reset_clip();
+        self.cv.unclip();
         d
     }
 }
