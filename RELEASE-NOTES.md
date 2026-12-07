@@ -13,8 +13,9 @@ The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
   Ctrl+PageUp and Ctrl+PageDown, F5, Tab, the table keys with and without
   Shift, Ctrl+A, Ctrl+C, Ctrl+V, Menu and Shift+F10, Enter, Esc, `y`, `n`,
   Left and Right in a confirmation, Ctrl+H in a folder choice, Ctrl+Q and
-  Ctrl+W, also with Shift). Ctrl with Tab or the arrow keys no longer
-  acts as the bare key (they never were keys of their own).
+  Ctrl+W, also with Shift). Ctrl with Tab, Up, Down, Home and End still
+  acts as the bare key (hidden from the help); Ctrl+PageUp and
+  Ctrl+PageDown keep their own meaning (the page before and the next).
 - HiDPI: the window follows the suite's scale (`NIRU_UI_SCALE`, `ui_scale`
   in `~/.config/niruwm/appearance.toml`, else `Xft.dpi`) on top of the
   theme's font size; at scale 1 nothing changes.

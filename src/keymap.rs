@@ -59,19 +59,39 @@ pub fn table() -> Keymap<K> {
         .bind("Ctrl+PgDn", K::NextPage, "The next page")
         .bind("Ctrl+PgUp", K::PrevPage, "The page before")
         .bind("F5", K::Refresh, "Refresh the page")
-        .bind("Tab", K::NextFocus, "The next field or table")
-        .bind("Shift+Tab", K::PrevFocus, "The field or table before")
+        .bind("Tab, ~Ctrl+Tab", K::NextFocus, "The next field or table")
+        .bind(
+            "Shift+Tab, ~Ctrl+Shift+Tab",
+            K::PrevFocus,
+            "The field or table before",
+        )
         .section("Tables")
-        .bind("Up, ~Shift+Up", K::Up, "Move up (Shift extends)")
-        .bind("Down, ~Shift+Down", K::Down, "Move down (Shift extends)")
+        .bind(
+            "Up, ~Shift+Up, ~Ctrl+Up, ~Ctrl+Shift+Up",
+            K::Up,
+            "Move up (Shift extends)",
+        )
+        .bind(
+            "Down, ~Shift+Down, ~Ctrl+Down, ~Ctrl+Shift+Down",
+            K::Down,
+            "Move down (Shift extends)",
+        )
         .bind("PgUp, ~Shift+PgUp", K::PageUp, "Up a page (Shift extends)")
         .bind(
             "PgDn, ~Shift+PgDn",
             K::PageDown,
             "Down a page (Shift extends)",
         )
-        .bind("Home, ~Shift+Home", K::Home, "To the first (Shift extends)")
-        .bind("End, ~Shift+End", K::End, "To the last (Shift extends)")
+        .bind(
+            "Home, ~Shift+Home, ~Ctrl+Home, ~Ctrl+Shift+Home",
+            K::Home,
+            "To the first (Shift extends)",
+        )
+        .bind(
+            "End, ~Shift+End, ~Ctrl+End, ~Ctrl+Shift+End",
+            K::End,
+            "To the last (Shift extends)",
+        )
         .bind("Ctrl+A, ~Ctrl+Shift+A", K::SelectAll, "Select all rows")
         .bind(
             "Ctrl+C, ~Ctrl+Shift+C",
@@ -153,6 +173,12 @@ mod tests {
             (ev(0x6e, Some('n'), false, false, false), K::No),
             (ev(0x68, Some('h'), false, true, false), K::Hidden),
             (ev(0xffbe, None, false, false, false), K::Help),
+            (ev(0xff09, None, false, true, false), K::NextFocus),
+            (ev(0xfe20, None, true, true, false), K::PrevFocus),
+            (ev(0xff52, None, false, true, false), K::Up),
+            (ev(0xff54, None, true, true, false), K::Down),
+            (ev(0xff50, None, false, true, false), K::Home),
+            (ev(0xff57, None, false, true, false), K::End),
         ];
         for (k, want) in cases {
             assert_eq!(t.lookup(&k), Some(want), "{k:?}");
