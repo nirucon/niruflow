@@ -8,6 +8,7 @@ mod config;
 mod docker;
 mod fmt;
 mod json;
+mod keymap;
 mod logo;
 mod media;
 mod projects;

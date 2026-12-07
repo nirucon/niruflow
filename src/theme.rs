@@ -129,6 +129,29 @@ pub struct Colors {
     pub error: u32,
 }
 
+impl Colors {
+    /// These colours as a NIRUKIT palette (for the help overlay); what
+    /// NIRUFLOW has no colour for comes from `base`.
+    pub fn palette(&self, base: nirukit::theme::Palette) -> nirukit::theme::Palette {
+        nirukit::theme::Palette {
+            background: self.bg,
+            surface: self.panel,
+            panel: self.panel,
+            foreground: self.fg,
+            muted: self.muted,
+            border: self.border,
+            accent: self.accent,
+            warning: self.warning,
+            error: self.error,
+            light: {
+                let c = |sh: u32| (self.bg >> sh) & 0xff;
+                c(16) * 299 + c(8) * 587 + c(0) * 114 > 128_000
+            },
+            ..base
+        }
+    }
+}
+
 /// The fixed palettes of 0.x: background, panel, text, muted, border, hover.
 fn fixed(name: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
     Some(match name {

@@ -1678,7 +1678,7 @@ impl App {
     pub(super) fn refresh_history(&mut self) {
         match crate::store::history(300) {
             Ok(rows) => self.history_rows = rows,
-            Err(e) => self.status = format!("Error: {e}"),
+            Err(e) => self.status = nirukit::look::could_not("read the history", &e.to_string()),
         }
         self.fill_history();
     }

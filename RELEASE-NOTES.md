@@ -1,3 +1,27 @@
+# Unreleased (p5-kit2): NIRUFLOW 1.2.0
+
+The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
+`nirukit::look`); needs NIRUKIT 0.6.0.
+
+- `?` and `F1` open a help overlay with every key, drawn from the same key
+  table the keys are dispatched from, in NIRUFLOW's own colours. In a text
+  field or a dialog's text box `?` types and F1 shows the keys. `Esc`,
+  `?`, `F1` or a click outside closes it.
+- `/` focuses the page's filter like `Ctrl+F`, and both now work with a
+  table focused too (before only with nothing focused).
+- All earlier keys keep working (Ctrl or Alt with `1` to `9`,
+  Ctrl+PageUp and Ctrl+PageDown, F5, Tab, the table keys with and without
+  Shift, Ctrl+A, Ctrl+C, Ctrl+V, Menu and Shift+F10, Enter, Esc, `y`, `n`,
+  Left and Right in a confirmation, Ctrl+H in a folder choice, Ctrl+Q and
+  Ctrl+W, also with Shift). Ctrl with Tab or the arrow keys no longer
+  acts as the bare key (they never were keys of their own).
+- HiDPI: the window follows the suite's scale (`NIRU_UI_SCALE`, `ui_scale`
+  in `~/.config/niruwm/appearance.toml`, else `Xft.dpi`) on top of the
+  theme's font size; at scale 1 nothing changes.
+- Errors in the status line read "Could not save the settings: REASON"
+  (also "finish the analysis" and "read the history") instead of
+  "Error: REASON".
+
 # NIRUFLOW 1.1.0
 
 Built on NIRUKIT (the shared toolkit of the NIRUX apps) instead of its own

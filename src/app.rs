@@ -5,9 +5,11 @@
 //! from the same pass) and the shell sends it tile by tile. Every scan runs
 //! on a worker thread.
 use crate::config::R;
+use crate::keymap::{self, K};
 use crate::theme::{self, Colors};
 use crate::ui::{keysym_char, Field, PickMode, Picker, Table};
 use nirukit::canvas::{Canvas, Rect};
+use nirukit::keys::{Help, Keymap};
 use nirukit::shell::{self, Frame, Icons, KeyEv, Mods, Mouse, Redraw, Waker};
 use nirukit::text::{Size, Text};
 use nirukit::x::Res;
@@ -258,6 +260,23 @@ impl App {
 impl shell::App for App {
     fn paint(&mut self, f: &mut Frame) {
         f.cv.blit(self.cv.tile, self.cv.pixels());
+        if self.help.open {
+            // The overlay in NIRUFLOW's own colours (its theme setting may
+            // differ from the desktop's).
+            let theme = nirukit::theme::Theme {
+                palette: self.c.palette(f.theme.palette.clone()),
+                font_px: self.font_px,
+                ..f.theme.clone()
+            };
+            let mut hf = Frame {
+                cv: &mut *f.cv,
+                text: &mut *f.text,
+                theme: &theme,
+            };
+            let area = Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h);
+            self.help
+                .paint(&mut hf, area, "NIRUFLOW keys", &self.keymap);
+        }
     }
 
     fn dirty(&mut self, out: &mut Vec<Rect>) {
@@ -272,6 +291,14 @@ impl shell::App for App {
     }
 
     fn prepare(&mut self, _text: &mut Text, theme: &nirukit::theme::Theme) {
+        // HiDPI: the theme's sizes times the suite's scale (1 on a normal
+        // screen, so nothing changes there).
+        let ui = nirukit::look::scale();
+        if ui != self.ui_scale {
+            self.ui_scale = ui;
+            self.font_px = (self.base_font_px * ui).round();
+            self.m = metrics(&self.text, self.font_px, self.base_s * ui);
+        }
         if theme.name != self.desktop_theme {
             self.desktop_theme.clone_from(&theme.name);
             self.reload_theme();
@@ -288,7 +315,7 @@ impl shell::App for App {
     }
 
     fn key(&mut self, k: &KeyEv) -> Redraw {
-        self.key_press(k.sym, k.ctrl, k.shift, k.alt);
+        self.key_press(k);
         Redraw::Full
     }
 
@@ -297,6 +324,14 @@ impl shell::App for App {
     }
 
     fn mouse(&mut self, m: Mouse) -> Redraw {
+        // The help overlay: the wheel scrolls it, a click outside closes it.
+        if self.help.open {
+            if matches!(m, Mouse::Press { .. }) {
+                self.help.mouse(m);
+                return Redraw::Full;
+            }
+            return Redraw::None;
+        }
         match m {
             Mouse::Press { x, y, button } => {
                 let Mods { ctrl, shift, .. } = self.mods;
@@ -444,6 +479,15 @@ impl Flow {
 }
 
 pub struct App {
+    /// The keys, and the help overlay drawn from them.
+    keymap: Keymap<K>,
+    help: Help,
+    /// The font size and scale of the theme, before the suite's HiDPI
+    /// scale (`ui_scale`, the factor in effect).
+    base_font_px: f32,
+    base_s: f32,
+    ui_scale: f32,
+    font_px: f32,
     /// The whole window's picture; the shell sends it tile by tile.
     cv: Canvas,
     text: Text,
@@ -632,6 +676,12 @@ impl App {
         let smoke_until = (std::env::var("NIRUFLOW_SMOKE").as_deref() == Ok("1"))
             .then(|| Instant::now() + Duration::from_millis(1500));
         let mut app = App {
+            keymap: keymap::table(),
+            help: Help::default(),
+            base_font_px: font_px,
+            base_s: s,
+            ui_scale: 1.0,
+            font_px,
             cv: Canvas::new(w as i32, h as i32),
             text,
             c,
@@ -732,7 +782,7 @@ impl App {
 
     pub fn save_cfg(&mut self) {
         if let Err(e) = crate::config::save(&self.cfg) {
-            self.status = format!("Error: {e}");
+            self.status = nirukit::look::could_not("save the settings", &e.to_string());
             self.info("Saving failed", &e);
         }
     }
@@ -780,7 +830,8 @@ impl App {
                         done(app, v);
                     }
                     Err(e) => {
-                        app.status = format!("Error: {e}");
+                        app.status =
+                            nirukit::look::could_not("finish the analysis", &e.to_string());
                         app.info("Analysis failed", &e);
                     }
                 }
@@ -1284,56 +1335,70 @@ impl App {
         }
     }
 
-    fn dialog_key(&mut self, ks: u32, ctrl: bool) {
+    /// Whether a typed character goes into text: a focused field or a
+    /// dialog with a text box (there `?` and `/` type; F1 shows the keys).
+    fn typing(&self) -> bool {
+        match self.dialogs.front() {
+            Some(d) => matches!(d.kind, DlgKind::Input | DlgKind::Age(_) | DlgKind::Pick(_)),
+            None => matches!(self.focus, Some(Focus::Field(_))),
+        }
+    }
+
+    fn dialog_key(&mut self, k: &KeyEv, act: Option<K>) {
+        let (ks, ctrl) = (k.sym, k.ctrl);
         let Some(d) = self.dialogs.front_mut() else {
             return;
         };
-        match ks {
-            0xff1b => return self.dialog_cancel(),
-            0xff0d | 0xff8d => {
+        match act {
+            Some(K::Close) => return self.dialog_cancel(),
+            Some(K::Accept) => {
                 if matches!(d.kind, DlgKind::Confirm) && !d.yes_focus {
                     return self.dialog_cancel();
                 }
                 return self.dialog_accept();
             }
-            0xff09 | 0xfe20 | 0xff51 | 0xff53 if matches!(d.kind, DlgKind::Confirm) => {
+            Some(K::NextFocus | K::PrevFocus | K::Switch) if matches!(d.kind, DlgKind::Confirm) => {
                 d.yes_focus = !d.yes_focus;
+                return;
+            }
+            Some(K::Paste) => {
+                self.paste_wanted = true;
                 return;
             }
             _ => {}
         }
-        if ctrl && (ks == 0x76 || ks == 0x56) {
-            self.paste_wanted = true;
-            return;
-        }
         let d = self.dialogs.front_mut().unwrap();
         match &mut d.kind {
-            DlgKind::Info => match ks {
-                0xff54 => d.detail_top = (d.detail_top + 1).min(d.detail.len().saturating_sub(1)),
-                0xff52 => d.detail_top = d.detail_top.saturating_sub(1),
-                0xff56 => d.detail_top = (d.detail_top + 10).min(d.detail.len().saturating_sub(1)),
-                0xff55 => d.detail_top = d.detail_top.saturating_sub(10),
+            DlgKind::Info => match act {
+                Some(K::Down) => {
+                    d.detail_top = (d.detail_top + 1).min(d.detail.len().saturating_sub(1))
+                }
+                Some(K::Up) => d.detail_top = d.detail_top.saturating_sub(1),
+                Some(K::PageDown) => {
+                    d.detail_top = (d.detail_top + 10).min(d.detail.len().saturating_sub(1))
+                }
+                Some(K::PageUp) => d.detail_top = d.detail_top.saturating_sub(10),
                 _ => {}
             },
-            DlgKind::Confirm => match ks {
-                0x79 | 0x59 => self.dialog_accept(),
-                0x6e | 0x4e => self.dialog_cancel(),
+            DlgKind::Confirm => match act {
+                Some(K::Yes) => self.dialog_accept(),
+                Some(K::No) => self.dialog_cancel(),
                 _ => {}
             },
-            DlgKind::Choice(items, sel) => match ks {
-                0xff54 => *sel = (*sel + 1).min(items.len().saturating_sub(1)),
-                0xff52 => *sel = sel.saturating_sub(1),
+            DlgKind::Choice(items, sel) => match act {
+                Some(K::Down) => *sel = (*sel + 1).min(items.len().saturating_sub(1)),
+                Some(K::Up) => *sel = sel.saturating_sub(1),
                 _ => {}
             },
-            DlgKind::Age(unit) if ks == 0xff52 || ks == 0xff54 => {
+            DlgKind::Age(unit) if matches!(act, Some(K::Up | K::Down)) => {
                 let n: i64 = d.field.text.trim().parse().unwrap_or(1);
-                let n = if ks == 0xff52 { n + 1 } else { n - 1 }.clamp(1, 3650);
+                let n = if act == Some(K::Up) { n + 1 } else { n - 1 }.clamp(1, 3650);
                 d.field.set(&n.to_string());
                 let _ = unit;
             }
             DlgKind::Age(_) | DlgKind::Input | DlgKind::Pick(_) => {
                 if let DlgKind::Pick(p) = &mut d.kind {
-                    if ks == 0x68 && ctrl {
+                    if act == Some(K::Hidden) {
                         p.hidden = !p.hidden;
                         p.list();
                         return;
@@ -1351,7 +1416,18 @@ impl App {
         }
     }
 
-    fn key_press(&mut self, ks: u32, ctrl: bool, shift: bool, alt: bool) {
+    fn key_press(&mut self, k: &KeyEv) {
+        let (ks, ctrl, shift, alt) = (k.sym, k.ctrl, k.shift, k.alt);
+        // The help overlay holds every key while it is open.
+        if self.help.key(k) {
+            return;
+        }
+        let act = self.keymap.lookup(k);
+        // F1 always shows the keys; `?` where it does not type.
+        if act == Some(K::Help) && (k.ch != Some('?') || !self.typing()) {
+            self.help.show();
+            return;
+        }
         if let Some(p) = &mut self.popup {
             match ks {
                 0xff1b => self.popup = None,
@@ -1367,50 +1443,50 @@ impl App {
             return;
         }
         if !self.dialogs.is_empty() {
-            return self.dialog_key(ks, ctrl);
+            return self.dialog_key(k, act);
         }
         // Window-wide keys.
-        if ctrl && matches!(ks, 0x71 | 0x51 | 0x77 | 0x57) {
-            return self.try_close();
-        }
-        if (ctrl || alt) && (0x31..=0x39).contains(&ks) {
-            return self.navigate((ks - 0x31) as usize);
-        }
-        if ctrl && ks == 0xff56 {
-            return self.navigate((self.page + 1) % PAGES.len());
-        }
-        if ctrl && ks == 0xff55 {
-            return self.navigate((self.page + PAGES.len() - 1) % PAGES.len());
-        }
-        if ks == 0xffc2 {
-            return self.refresh_page();
-        }
-        if ks == 0xff09 || ks == 0xfe20 {
-            return self.cycle_focus(ks == 0xfe20 || shift);
+        match act {
+            Some(K::Quit) => return self.try_close(),
+            Some(K::Page) => {
+                let digit = keysym_char(ks)
+                    .and_then(|c| c.to_digit(10))
+                    .or_else(|| keysym_char(k.base).and_then(|c| c.to_digit(10)));
+                if let Some(d @ 1..=9) = digit {
+                    return self.navigate(d as usize - 1);
+                }
+                return;
+            }
+            Some(K::NextPage) => return self.navigate((self.page + 1) % PAGES.len()),
+            Some(K::PrevPage) => return self.navigate((self.page + PAGES.len() - 1) % PAGES.len()),
+            Some(K::Refresh) => return self.refresh_page(),
+            Some(K::NextFocus) => return self.cycle_focus(false),
+            Some(K::PrevFocus) => return self.cycle_focus(true),
+            _ => {}
         }
         match self.focus {
             Some(Focus::Field(f)) => {
-                match ks {
-                    0xff1b => {
+                match act {
+                    Some(K::Close) => {
                         self.focus = None;
                         return;
                     }
-                    0xff0d | 0xff8d => {
+                    Some(K::Accept) => {
                         if f == FieldId::MediaRoots {
                             self.button(Btn::MediaScan);
                         }
                         return;
                     }
+                    Some(K::Paste) => {
+                        self.paste_wanted = true;
+                        return;
+                    }
+                    Some(K::Copy) => {
+                        let t = self.fields[f as usize].text.clone();
+                        self.copy(t);
+                        return;
+                    }
                     _ => {}
-                }
-                if ctrl && (ks == 0x76 || ks == 0x56) {
-                    self.paste_wanted = true;
-                    return;
-                }
-                if ctrl && (ks == 0x63 || ks == 0x43) {
-                    let t = self.fields[f as usize].text.clone();
-                    self.copy(t);
-                    return;
                 }
                 let fl = &mut self.fields[f as usize];
                 let mut changed = fl.key(ks, ctrl);
@@ -1427,52 +1503,55 @@ impl App {
             Some(Focus::Table(t)) => {
                 let page = self.tables[t as usize].visible.max(1) as i64;
                 let tb = &mut self.tables[t as usize];
-                match ks {
-                    0xff54 => tb.move_cursor(1, shift),
-                    0xff52 => tb.move_cursor(-1, shift),
-                    0xff56 => tb.move_cursor(page, shift),
-                    0xff55 => tb.move_cursor(-page, shift),
-                    0xff50 => tb.move_cursor(-(tb.rows.len() as i64), shift),
-                    0xff57 => tb.move_cursor(tb.rows.len() as i64, shift),
-                    0x61 | 0x41 if ctrl => tb.select_all(),
-                    0x63 | 0x43 if ctrl => {
+                match act {
+                    Some(K::Down) => tb.move_cursor(1, shift),
+                    Some(K::Up) => tb.move_cursor(-1, shift),
+                    Some(K::PageDown) => tb.move_cursor(page, shift),
+                    Some(K::PageUp) => tb.move_cursor(-page, shift),
+                    Some(K::Home) => tb.move_cursor(-(tb.rows.len() as i64), shift),
+                    Some(K::End) => tb.move_cursor(tb.rows.len() as i64, shift),
+                    Some(K::SelectAll) => tb.select_all(),
+                    Some(K::Copy) => {
                         let t = tb.selected_text();
                         self.copy(t);
                         return;
                     }
-                    0xff67 if t == TableId::Storage => {
-                        let (x, y) = (
-                            self.mouse.0.max(self.content.x + 40),
-                            self.mouse.1.max(self.content.y + 40),
-                        );
+                    Some(K::Menu) if t == TableId::Storage => {
+                        let (x, y) = if ks == 0xff67 {
+                            (
+                                self.mouse.0.max(self.content.x + 40),
+                                self.mouse.1.max(self.content.y + 40),
+                            )
+                        } else {
+                            (self.content.x + 80, self.content.y + 120)
+                        };
                         return self.context_menu(x, y);
                     }
-                    0xffc7 if shift && t == TableId::Storage => {
-                        let (x, y) = (self.content.x + 80, self.content.y + 120);
-                        return self.context_menu(x, y);
-                    }
-                    0xff1b => {
+                    Some(K::Close) => {
                         self.focus = None;
                         return;
                     }
+                    Some(K::Find) => return self.find(),
                     _ => return,
                 }
                 self.table_selection_changed(t);
             }
-            None => match ks {
-                0xff54 | 0xff52 => {
+            None => match act {
+                Some(K::Up | K::Down) => {
                     if let Some(t) = self.page_tables().first().copied() {
                         self.focus = Some(Focus::Table(t));
                     }
                 }
-                _ => {
-                    if ctrl && (ks == 0x66 || ks == 0x46) {
-                        if let Some(f) = self.page_fields().first().copied() {
-                            self.focus = Some(Focus::Field(f));
-                        }
-                    }
-                }
+                Some(K::Find) => self.find(),
+                _ => {}
             },
+        }
+    }
+
+    /// `/`, Ctrl+F: the page's filter (its first field).
+    fn find(&mut self) {
+        if let Some(f) = self.page_fields().first().copied() {
+            self.focus = Some(Focus::Field(f));
         }
     }
 

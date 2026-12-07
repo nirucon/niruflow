@@ -145,11 +145,13 @@ file once even when locations overlap (home and `~/Nextcloud`), and
 | Up, Down, PageUp, PageDown, Home, End | Move in a table (Shift extends) |
 | Ctrl+A | Select all rows |
 | Ctrl+C | Copy the selected rows (tab separated) |
-| Ctrl+F | Focus the page's filter |
+| Ctrl+F, / | Focus the page's filter |
 | Menu, Shift+F10 | Storage context menu (also right click) |
 | F5 | Refresh the page |
 | Enter / Escape | Confirm / cancel a dialog (Yes/No dialogs default to No) |
+| Ctrl+V | Paste into a field |
 | Ctrl+Q, Ctrl+W | Close |
+| ?, F1 | All keys (the help overlay; in a text field only F1) |
 
 Folder and file choices use a built-in browser: type a path, or click
 (double-click opens a folder); Ctrl+H shows hidden folders.
