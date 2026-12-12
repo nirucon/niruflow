@@ -48,7 +48,8 @@ active NIRUWM theme.
 
 - Linux on x86_64 with X11 (under Wayland through XWayland). The release
   binary is static (musl), so there is nothing else to install; fonts come
-  from fontconfig (`fc-match`), with DejaVu Sans Mono as the fallback.
+  from fontconfig (`fc-match`): Nirufont Mono (the NIRUX font), else
+  JetBrains Mono, with DejaVu Sans Mono as the last fallback.
 - `curl` or `wget` and `sha256sum` for the installer to fetch the release.
 - Optional: Docker for the Docker views; systemd for the scheduler (on Void
   or other non-systemd systems, schedule `niruflow run-enabled` with cron or
